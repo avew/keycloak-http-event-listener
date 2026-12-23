@@ -18,89 +18,84 @@
 package io.github.avew.keycloak.providers.events.http;
 
 import com.google.gson.Gson;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import org.jboss.logging.Logger;
 import org.keycloak.events.Event;
 import org.keycloak.events.EventListenerProvider;
 import org.keycloak.events.EventType;
 import org.keycloak.events.admin.AdminEvent;
 import org.keycloak.events.admin.OperationType;
 
-import java.util.Set;
-import java.lang.Exception;
-
-import okhttp3.*;
-
 import java.io.IOException;
+import java.util.Set;
 
 /**
+ * Posts each event as JSON to the configured endpoint, from the thread that produced the event.
+ * A failed request is logged and dropped: the login or admin action that produced the event must
+ * not fail because the webhook is down.
+ *
  * @author <a href="mailto:jessy.lenne@stadline.com">Jessy Lenne</a>
  */
 public class HTTPEventListenerProvider implements EventListenerProvider {
-    private final OkHttpClient httpClient = new OkHttpClient();
-    private Set<EventType> excludedEvents;
-    private Set<OperationType> excludedAdminOperations;
-    private String serverUri;
-    private String username;
-    private String password;
-    public static final String publisherId = "keycloak";
-    public String TOPIC;
-    public static final MediaType JSON
-            = MediaType.parse("application/json; charset=utf-8");
 
-    public HTTPEventListenerProvider(Set<EventType> excludedEvents, Set<OperationType> excludedAdminOperations, String serverUri, String username, String password, String topic) {
+    static final String API_KEY_HEADER = "X-API-KEY";
+
+    private static final Logger LOG = Logger.getLogger(HTTPEventListenerProvider.class);
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final Gson GSON = new Gson();
+
+    private final OkHttpClient httpClient;
+    private final Set<EventType> excludedEvents;
+    private final Set<OperationType> excludedAdminOperations;
+    private final String serverUri;
+    private final String apiKey;
+
+    HTTPEventListenerProvider(OkHttpClient httpClient, Set<EventType> excludedEvents,
+                              Set<OperationType> excludedAdminOperations, String serverUri, String apiKey) {
+        this.httpClient = httpClient;
         this.excludedEvents = excludedEvents;
         this.excludedAdminOperations = excludedAdminOperations;
         this.serverUri = serverUri;
-        this.username = username;
-        this.password = password;
-        this.TOPIC = topic;
+        this.apiKey = apiKey;
     }
 
     @Override
     public void onEvent(Event event) {
-        if (this.excludedEvents != null && this.excludedEvents.contains(event.getType())) {
+        if (excludedEvents.contains(event.getType())) {
             return;
         }
-        final String stringEvent = this.toString(event);
-        try {
-            RequestBody(stringEvent);
-        } catch (Exception e) {
-            System.out.println("UH OH!! " + e);
-            e.printStackTrace();
-        }
+        post(GSON.toJson(event), event.getType() + " event");
     }
 
     @Override
     public void onEvent(AdminEvent event, boolean includeRepresentation) {
-        if (this.excludedAdminOperations != null && this.excludedAdminOperations.contains(event.getOperationType())) {
+        if (excludedAdminOperations.contains(event.getOperationType())) {
             return;
         }
-        final String stringEvent = this.toString(event);
-        try {
-            RequestBody(stringEvent);
-        } catch (Exception e) {
-            System.out.println("UH OH!! " + e);
-            e.printStackTrace();
+        post(GSON.toJson(event), event.getOperationType() + " admin event");
+    }
+
+    private void post(String json, String what) {
+        Request.Builder request = new Request.Builder().url(serverUri).post(RequestBody.create(json, JSON));
+        if (apiKey != null) {
+            request.header(API_KEY_HEADER, apiKey);
         }
-    }
-
-    @SuppressWarnings("deprecation")
-    private void RequestBody(String stringEvent) throws IOException {
-        RequestBody body = RequestBody.create(HTTPEventListenerProvider.JSON, stringEvent);
-        Request request = new Request.Builder().url(this.serverUri).post(body).build();
-        Response response = this.httpClient.newCall(request).execute();
-        if (!response.isSuccessful()) {
-            throw new IOException("Unexpected code " + response);
+        LOG.debugf("Posting %s to %s: %s", what, serverUri, json);
+        try (Response response = httpClient.newCall(request.build()).execute()) {
+            String body = response.body() == null ? "" : response.body().string();
+            if (response.isSuccessful()) {
+                LOG.debugf("%s accepted by %s: %d %s", what, serverUri, response.code(), body);
+            } else {
+                LOG.warnf("%s rejected by %s: %d %s", what, serverUri, response.code(), body);
+            }
+        } catch (IOException | RuntimeException e) {
+            LOG.warnf("%s not delivered to %s: %s", what, serverUri, e.toString());
+            LOG.debug("Delivery failure", e);
         }
-        System.out.println(response.body().string());
-    }
-
-
-    private String toString(final Event event) {
-        return new Gson().toJson(event);
-    }
-
-    private String toString(final AdminEvent adminEvent) {
-        return new Gson().toJson(adminEvent);
     }
 
     @Override

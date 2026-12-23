@@ -1,66 +1,115 @@
 # keycloak-event-listener-http
 
-Use Keycloak Version 18.0.2
+A Keycloak event listener provider (`http`) that POSTs every user event and admin event of a
+realm as JSON to an HTTP endpoint, for example the audit service of this platform.
 
-A Keycloak SPI that publishes events to an HTTP Webhook.
-A (largely) adaptation of @mhui mhuin/keycloak-event-listener-mqtt SPI.
-Extended by @darrensapalo
-to [enable building the JAR files from docker images](https://sapalo.dev/2021/06/16/send-keycloak-webhook-events/).
+Originally an adaptation of mhuin's `keycloak-event-listener-mqtt`. Built and tested against
+Keycloak **26.8.4**; the same jar also runs on 25.0.6.
 
-# Build
+## Build
 
-## Build on your local machine
-
-```
-mvn clean install
-```
-
-# Deploy
-
-* Copy target/event-listener-http-jar-with-dependencies.jar to {KEYCLOAK_HOME}/providers
-
-# Use
+Java 17 or newer and Maven.
 
 ```
-bin\kc.bat start-dev --http-relative-path=/auth --spi-events-listener-http-server-uri=http://127.0.0.1:9191/svc/audit/webhook
+mvn clean package
 ```
 
-Request Logout
+Deploy `target/event-listener-http-jar-with-dependencies.jar`. The Keycloak jars are `provided`
+and must stay that way: a provider jar that carries copies of `keycloak-core` or
+`keycloak-common` stops the server at startup (`IllegalAccessError` or
+`loader constraint violation`), whatever their version.
+
+To build against another Keycloak release: `mvn clean package -Dversion.keycloak=26.8.3`.
+
+## Deploy
+
+1. Copy the jar to `{KEYCLOAK_HOME}/providers/` (in a container image: before `kc.sh build`).
+2. Run `kc.sh build` for an optimized image, or let `start`/`start-dev` build on startup.
+3. In the Admin Console, enable the listener for the realm:
+   *Realm settings* → *Events* → *Event listeners* → add `http`. Saving the events configuration
+   fails with `Unknown event listener` while the jar is missing.
+
+## Configuration
+
+Options are SPI options of the provider `http` in the SPI `events-listener`. Both formats work on
+Keycloak 26.8.4:
 
 ```
+--spi-events-listener--http--server-uri=http://audit-svc:9101/webhook      # Keycloak 26.3+
+--spi-events-listener-http-server-uri=http://audit-svc:9101/webhook        # older format
+```
+
+As environment variables: `KC_SPI_EVENTS_LISTENER__HTTP__SERVER_URI`.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `server-uri` | `http://localhost:9191/svc/audit/webhook` | Endpoint that receives the JSON `POST` |
+| `api-key` | none | Sent as header `X-API-KEY` on every request when set |
+| `exclude-events` | none | Comma-separated user event types that are not sent, e.g. `CODE_TO_TOKEN,REFRESH_TOKEN`. Names Keycloak no longer knows are skipped with a warning instead of stopping the server |
+| `excludes-operations` | none | Comma-separated admin operation types (`CREATE`, `UPDATE`, `DELETE`, `ACTION`) that are not sent. Admin events are only produced when the realm has *Admin events* enabled |
+
+The request is sent synchronously from the thread that produced the event, with OkHttp's default
+timeouts (10 seconds each for connect, read and write). A slow endpoint therefore slows the
+login that triggered the event, and a failed request is logged and dropped, not retried.
+
+## Payload
+
+User event (`LOGIN`), as produced by Keycloak 26.8.4:
+
+```json
 {
-  "id": "5ec4bad0-e520-48cc-87c2-537b6efed74f",
-  "time": 1667970659751,
-  "type": "LOGOUT",
-  "realmId": "a0a8da50-0d25-4369-8531-c897f7bfd6ef",
-  "userId": "acda725a-e150-41c7-904f-342f3f49b7d8",
-  "sessionId": "655d6597-0a43-4342-a49a-112665be7081",
-  "ipAddress": "127.0.0.1",
-  "details": {
-    "redirect_uri": "http://localhost:8080/auth/admin/master/console/#/realms/master"
-  }
-}
-```
-
-Request Login
-
-```
-{
-  "id": "d65786f1-d762-4789-af13-003d0cda3289",
-  "time": 1667970691920,
+  "id": "...",
+  "time": 1766400000000,
   "type": "LOGIN",
-  "realmId": "a0a8da50-0d25-4369-8531-c897f7bfd6ef",
-  "clientId": "security-admin-console",
-  "userId": "acda725a-e150-41c7-904f-342f3f49b7d8",
-  "sessionId": "bef577d1-7a2e-43bd-bcbc-1f25e9040884",
-  "ipAddress": "127.0.0.1",
+  "realmId": "...",
+  "realmName": "myrealm",
+  "clientId": "my-client",
+  "userId": "...",
+  "sessionId": "...",
+  "ipAddress": "10.0.0.1",
   "details": {
     "auth_method": "openid-connect",
     "auth_type": "code",
-    "redirect_uri": "http://localhost:8080/auth/admin/master/console/#/realms/master",
+    "redirect_uri": "https://app.example/callback",
     "consent": "no_consent_required",
-    "code_id": "bef577d1-7a2e-43bd-bcbc-1f25e9040884",
-    "username": "superadmin"
+    "code_id": "...",
+    "username": "jdoe"
   }
 }
 ```
+
+Admin event (`CREATE` of a user):
+
+```json
+{
+  "id": "...",
+  "time": 1766400000000,
+  "realmId": "...",
+  "realmName": "myrealm",
+  "authDetails": { "realmId": "...", "realmName": "master", "clientId": "...", "userId": "...", "ipAddress": "10.0.0.1" },
+  "resourceType": "USER",
+  "operationType": "CREATE",
+  "resourcePath": "users/...",
+  "representation": "{...}"
+}
+```
+
+Admin events have no `type` field; consumers that switch on `type` must handle that. Newer
+Keycloak releases add fields and details (26.8.4 adds `refresh_token_provider_id` to `LOGIN`
+details) and new event types (`UPDATE_CREDENTIAL`, `REMOVE_CREDENTIAL` since 26.0, next to the
+deprecated `UPDATE_PASSWORD`), so consumers should ignore what they do not know.
+
+## Logging
+
+The provider logs through JBoss Logging under `io.github.avew.keycloak.providers.events.http`.
+Failed requests are logged at `WARN` with the HTTP status; request and response bodies only at
+`DEBUG`.
+
+## Tests
+
+```
+mvn test
+```
+
+The tests start a local HTTP server (OkHttp `MockWebServer`) in place of the webhook; no Keycloak
+server is needed.
