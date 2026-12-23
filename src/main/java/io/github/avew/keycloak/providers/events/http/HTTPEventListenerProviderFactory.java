@@ -17,6 +17,8 @@
 
 package io.github.avew.keycloak.providers.events.http;
 
+import okhttp3.OkHttpClient;
+import org.jboss.logging.Logger;
 import org.keycloak.Config;
 import org.keycloak.events.EventListenerProvider;
 import org.keycloak.events.EventListenerProviderFactory;
@@ -25,60 +27,85 @@ import org.keycloak.events.admin.OperationType;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
 
-import java.util.HashSet;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
- * @author <a href="mailto:jessy.lenne@stadline.com">Jessy Lennee</a>
+ * Builds the {@code http} event listener from its SPI options: {@code serverUri}, {@code apiKey},
+ * {@code exclude-events} and {@code excludesOperations}. On the command line they are
+ * {@code --spi-events-listener--http--server-uri}, {@code --api-key}, {@code --exclude-events}
+ * and {@code --excludes-operations}. One HTTP client is shared by every provider instance.
+ *
+ * @author <a href="mailto:jessy.lenne@stadline.com">Jessy Lenne</a>
  */
 public class HTTPEventListenerProviderFactory implements EventListenerProviderFactory {
 
-    private Set<EventType> excludedEvents;
-    private Set<OperationType> excludedAdminOperations;
-    private String serverUri;
-    private String username;
-    private String password;
-    private String topic;
+    public static final String ID = "http";
+    static final String DEFAULT_SERVER_URI = "http://localhost:9191/svc/audit/webhook";
+
+    private static final Logger LOG = Logger.getLogger(HTTPEventListenerProviderFactory.class);
+
+    private Set<EventType> excludedEvents = Collections.emptySet();
+    private Set<OperationType> excludedAdminOperations = Collections.emptySet();
+    private String serverUri = DEFAULT_SERVER_URI;
+    private String apiKey;
+    private OkHttpClient httpClient;
 
     @Override
     public EventListenerProvider create(KeycloakSession session) {
-        return new HTTPEventListenerProvider(excludedEvents, excludedAdminOperations, serverUri, username, password, topic);
+        return new HTTPEventListenerProvider(httpClient, excludedEvents, excludedAdminOperations, serverUri, apiKey);
     }
 
     @Override
     public void init(Config.Scope config) {
-        final String[] excludes = config.getArray("exclude-events");
-        if (excludes != null) {
-            this.excludedEvents = new HashSet<>();
-            for (final String e : excludes) {
-                this.excludedEvents.add(EventType.valueOf(e));
+        excludedEvents = known(config.getArray("exclude-events"), EventType::valueOf, "exclude-events");
+        excludedAdminOperations = known(config.getArray("excludesOperations"), OperationType::valueOf, "excludesOperations");
+        serverUri = config.get("serverUri", DEFAULT_SERVER_URI);
+        apiKey = config.get("apiKey");
+        httpClient = new OkHttpClient();
+        LOG.infof("http event listener posts to %s (%d excluded event types, %d excluded admin operations, api key %s)",
+                serverUri, excludedEvents.size(), excludedAdminOperations.size(), apiKey == null ? "not set" : "set");
+    }
+
+    /**
+     * Keycloak removes event types over time (UPDATE_PASSWORD is deprecated since 26.0). A name the
+     * running server no longer knows is skipped with a warning; it must not keep the server from
+     * starting.
+     */
+    private static <T extends Enum<T>> Set<T> known(String[] names, Function<String, T> valueOf, String option) {
+        if (names == null) {
+            return Collections.emptySet();
+        }
+        Set<T> values = new LinkedHashSet<>();
+        for (String name : names) {
+            try {
+                values.add(valueOf.apply(name));
+            } catch (IllegalArgumentException e) {
+                LOG.warnf("Option %s names '%s', which this Keycloak does not know; ignored", option, name);
             }
         }
-        final String[] excludesOperations = config.getArray("excludesOperations");
-        if (excludesOperations != null) {
-            this.excludedAdminOperations = new HashSet<OperationType>();
-            for (final String e2 : excludesOperations) {
-                this.excludedAdminOperations.add(OperationType.valueOf(e2));
-            }
-        }
-        this.serverUri = config.get("serverUri", "http://localhost:9191/svc/audit/webhook");
-        this.username = config.get("username", (String) null);
-        this.password = config.get("password", (String) null);
-        this.topic = config.get("topic", "keycloak/events");
+        return Collections.unmodifiableSet(values);
     }
 
     @Override
     public void postInit(KeycloakSessionFactory factory) {
-
     }
 
     @Override
     public void close() {
+        if (httpClient == null) {
+            return;
+        }
+        httpClient.dispatcher().executorService().shutdown();
+        httpClient.connectionPool().evictAll();
+        httpClient = null;
     }
 
     @Override
     public String getId() {
-        return "http";
+        return ID;
     }
 
 }
